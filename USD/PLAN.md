@@ -1,9 +1,11 @@
 # DexArm USD Digital Twin - Implementation Plan
 
 ## Goal
-Create a physics-enabled USD (Universal Scene Description) digital twin of the DexArm
-robot with collision geometry, Newton physics solver, and physics materials for
-NVIDIA Isaac Sim simulation.
+Create a physics-enabled USD digital twin of the DexArm robot with collision
+geometry, Newton physics solver, and physics materials for NVIDIA Isaac Sim.
+
+**Approach:** Agents write Python scripts using the `pxr` OpenUSD API to
+programmatically build the USD scene — not hand-authored USDA.
 
 ---
 
@@ -11,12 +13,14 @@ NVIDIA Isaac Sim simulation.
 
 ```
 USD/
-├── DexArm.usda                  # Main composed stage (references all below)
-├── DexArm_physics_scene.usda    # PhysicsScene + solver config (Newton/PhysX)
-├── DexArm_materials.usda        # Physics materials (friction, restitution)
-├── DexArm_robot.usda            # Articulation: links, joints, collision meshes
-├── DexArm_isaac_sim.py          # Python loader script for Isaac Sim
-└── urdf-to-usd/                 # AgentSkill for reusable URDF->USD conversion
+├── build_scene.py               # Orchestrator: runs all builders, saves final .usda
+├── build_physics_scene.py       # Agent A output: PhysicsScene + solver config
+├── build_materials.py           # Agent B output: physics materials
+├── build_robot.py               # Agent C output: links, joints, collision, articulation
+├── build_ground.py              # Agent D output: ground plane + stage metadata
+├── isaac_sim_loader.py          # Agent E output: Isaac Sim runtime loader
+├── DexArm.usda                  # Generated output (from build_scene.py)
+└── urdf-to-usd/                 # Agent F output: reusable AgentSkill
     ├── SKILL.md
     ├── scripts/
     │   └── convert.py
@@ -26,65 +30,143 @@ USD/
 
 ---
 
-## Steps (Parallelizable via Agents)
+## Agent Token Budget Estimates
 
-### Step 1: Physics Scene & Solver (Agent A)
-**File:** `DexArm_physics_scene.usda`
-- Define `PhysicsScene` prim with Newton (PhysX GPU) solver
-- Configure solver iterations (position: 16, velocity: 1)
-- Set gravity vector (0, 0, -9.81)
-- Set simulation time step (1/60s for Isaac Sim default)
-- Enable GPU dynamics and broadphase
-- Configure contact/rest offsets for collision detection
+Each agent writes a Python script. Budgets estimated from code complexity.
 
-### Step 2: Physics Materials (Agent B)
-**File:** `DexArm_materials.usda`
-- Define `PhysicsMaterial` for robot body (PLA/ABS plastic)
-  - Static friction: 0.5, Dynamic friction: 0.4, Restitution: 0.1
-- Define `PhysicsMaterial` for gripper fingers (rubber-like)
-  - Static friction: 1.0, Dynamic friction: 0.8, Restitution: 0.01
-- Define `PhysicsMaterial` for metal joints
-  - Static friction: 0.3, Dynamic friction: 0.2, Restitution: 0.05
-- Bind materials to appropriate collision meshes
+| Agent | Script | Est. Lines | Est. Output Tokens | Est. Total Tokens (w/ prompt) | Parallel Group |
+|-------|--------|------------|-------------------|-------------------------------|----------------|
+| **A** | `build_physics_scene.py` | ~60 | ~1,200 | ~4,000 | Group 1 |
+| **B** | `build_materials.py` | ~80 | ~1,600 | ~5,000 | Group 1 |
+| **C** | `build_robot.py` | ~350 | ~7,000 | ~14,000 | Group 1 |
+| **D** | `build_ground.py` + `build_scene.py` | ~80 | ~1,600 | ~5,000 | Group 2 (after A-C) |
+| **E** | `isaac_sim_loader.py` | ~120 | ~2,400 | ~6,000 | Group 1 |
+| **F** | `urdf-to-usd/` skill | ~200 | ~4,000 | ~8,000 | Group 1 |
+| | | **~890** | **~17,800** | **~42,000** | |
 
-### Step 3: Robot Articulation & Collision Bodies (Agent C - largest task)
-**File:** `DexArm_robot.usda`
-- Map all 20 URDF links to USD Xform prims with:
-  - `PhysicsRigidBodyAPI` (mass, inertia, center of mass)
-  - `PhysicsCollisionAPI` on mesh geometry
-  - `PhysxCollisionAPI` (contact/rest offsets)
-  - Visual mesh references to `../URDF/STL/*.stl`
-  - Collision mesh references (same STLs, or simplified)
-- Map all 18 URDF joints to USD physics joints:
-  - Revolute joints with limits, damping, stiffness
-  - Fixed joints for gripper base attachments
-  - Continuous joint for gripper axis rotation
-  - Joint drives (position/velocity targets for Isaac Sim control)
-- Set `PhysicsArticulationRootAPI` on root link (B_Fix)
-- Configure mass properties per link (estimated from mesh volume)
+### Budget Breakdown Rationale
 
-### Step 4: Main Composed Stage (Agent D)
-**File:** `DexArm.usda`
-- Set up USD stage metadata (upAxis: Z, metersPerUnit: 1.0)
-- Reference/sublayer the physics scene, materials, and robot files
-- Add a ground plane with collision for testing
-- Set default prim for Isaac Sim import
+**Agent A — Physics Scene (~4K tokens)**
+Simple script: create stage, add PhysicsScene prim, set ~10 solver attributes.
+Uses: `UsdPhysics.Scene`, `PhysxSchema.PhysxSceneAPI`
 
-### Step 5: Isaac Sim Loader Script (Agent E)
-**File:** `DexArm_isaac_sim.py`
-- Python script using `omni.isaac.core` and `omni.isaac.urdf`
-- Load the composed USD stage
-- Configure articulation controller
-- Set up joint position/velocity targets
-- Add contact reporter for gripper fingers
-- Optional: camera sensor attachment
+**Agent B — Materials (~5K tokens)**
+3 material definitions (plastic, rubber, metal) with friction/restitution.
+Uses: `UsdShade.Material`, `UsdPhysics.MaterialAPI`
 
-### Step 6: AgentSkill Definition (Agent F)
-**Directory:** `urdf-to-usd/`
-- Create `SKILL.md` following agentskills.io spec
-- Reusable skill for converting any URDF to physics-enabled USD
-- Include convert.py script using `pxr` (OpenUSD) Python bindings
-- Reference docs for customization
+**Agent C — Robot Articulation (~14K tokens) — CRITICAL PATH**
+Largest script. Must map all 20 links and 18 joints from the URDF:
+- Parse URDF XML for transforms, mesh paths, joint limits
+- Create Xform hierarchy with RigidBodyAPI per link
+- Add collision meshes with PhysicsCollisionAPI
+- Create RevoluteJoint/FixedJoint prims with limits and drives
+- Set ArticulationRootAPI on base link
+- Handle mimic joints via joint drives
+Uses: `UsdGeom`, `UsdPhysics`, `PhysxSchema`, `xml.etree`
+
+**Agent D — Ground + Orchestrator (~5K tokens)**
+Ground plane collider + `build_scene.py` that imports and runs A-C.
+Uses: `UsdGeom.Mesh`, `UsdPhysics.CollisionAPI`
+
+**Agent E — Isaac Sim Loader (~6K tokens)**
+Runtime script for Isaac Sim: load USD, configure ArticulationController,
+set joint targets, add contact sensor on gripper.
+Uses: `omni.isaac.core`, `omni.isaac.core.articulations`
+
+**Agent F — AgentSkill (~8K tokens)**
+SKILL.md + generic `convert.py` that reads any URDF and builds USD.
+More token-heavy due to documentation + generalized code.
+
+---
+
+## Steps (Execution Order)
+
+### Group 1 — Parallel (Agents A, B, C, E, F)
+
+#### Agent A: `build_physics_scene.py`
+```
+Writes a function: def build_physics_scene(stage) -> None
+- UsdPhysics.Scene.Define() at /World/PhysicsScene
+- PhysxSceneAPI: solver=TGS, posIter=16, velIter=1
+- GPU dynamics, GPU broadphase
+- Gravity (0, 0, -9.81)
+- Timestep 1/60
+- Contact/rest offsets
+```
+
+#### Agent B: `build_materials.py`
+```
+Writes a function: def build_materials(stage) -> dict[str, Sdf.Path]
+- Returns map of material name -> prim path
+- "plastic": staticFriction=0.5, dynamicFriction=0.4, restitution=0.1
+- "rubber":  staticFriction=1.0, dynamicFriction=0.8, restitution=0.01
+- "metal":   staticFriction=0.3, dynamicFriction=0.2, restitution=0.05
+```
+
+#### Agent C: `build_robot.py`
+```
+Writes a function: def build_robot(stage, materials: dict) -> None
+- Parses ../URDF/DexArm.urdf via xml.etree.ElementTree
+- For each <link>:
+  - UsdGeom.Xform at /World/DexArm/{link_name}
+  - UsdPhysics.RigidBodyAPI applied
+  - UsdPhysics.MassAPI with estimated mass/inertia
+  - Visual mesh: UsdGeom.Mesh referencing STL path
+  - Collision mesh: UsdGeom.Mesh + PhysicsCollisionAPI + PhysxCollisionAPI
+  - Bind appropriate physics material
+- For each <joint>:
+  - UsdPhysics.RevoluteJoint or FixedJoint
+  - body0/body1 relationships
+  - Joint limits from URDF <limit>
+  - UsdPhysics.DriveAPI for position control
+  - Damping=1e3, stiffness=1e4 (tunable)
+- ArticulationRootAPI on /World/DexArm
+- Mimic joints handled via matching drive targets in loader
+```
+
+#### Agent E: `isaac_sim_loader.py`
+```
+Standalone Isaac Sim script:
+- SimulationApp setup
+- Open/reference DexArm.usda
+- Get ArticulationView for DexArm
+- Set joint positions to home config
+- Step simulation loop
+- Contact sensor on gripper fingers
+```
+
+#### Agent F: `urdf-to-usd/` AgentSkill
+```
+SKILL.md (agentskills.io spec):
+  name: urdf-to-usd
+  description: Convert URDF robot descriptions to physics-enabled USD...
+scripts/convert.py:
+  - Generic version of Agent C's logic
+  - CLI: python convert.py --urdf <path> --output <path.usda>
+references/REFERENCE.md:
+  - USD physics schema reference
+  - Isaac Sim import guide
+```
+
+### Group 2 — Sequential (Agent D, after Group 1)
+
+#### Agent D: `build_ground.py` + `build_scene.py`
+```
+build_ground.py:
+  def build_ground(stage) -> None
+  - Ground plane at z=0 with collision
+  - 10x10m grid, PhysicsCollisionAPI
+
+build_scene.py (orchestrator):
+  - Usd.Stage.CreateNew("DexArm.usda")
+  - Set upAxis=Z, metersPerUnit=1.0
+  - Call build_physics_scene(stage)
+  - materials = build_materials(stage)
+  - build_robot(stage, materials)
+  - build_ground(stage)
+  - stage.SetDefaultPrim(world)
+  - stage.GetRootLayer().Save()
+```
 
 ---
 
@@ -96,7 +178,7 @@ USD/
 | `revolute`         | `PhysicsRevoluteJoint` | Position   |
 | `continuous`       | `PhysicsRevoluteJoint` | Velocity   |
 | `fixed`            | `PhysicsFixedJoint`    | N/A        |
-| `mimic` (revolute) | Revolute + Tendon/API  | Mimic      |
+| `mimic` (revolute) | Revolute + Drive sync  | Position   |
 
 ### Estimated Mass Properties (from typical DexArm)
 | Link          | Mass (kg) | Notes                  |
@@ -127,7 +209,7 @@ USD/
 ---
 
 ## Execution Strategy
-- **Steps 1, 2, 5, 6** can run in parallel (independent files)
-- **Step 3** is the critical path (largest, most complex)
-- **Step 4** depends on Steps 1-3 completing (composition layer)
-- Total: 6 agents, 4 parallel + 1 sequential + 1 independent
+- **Group 1:** Agents A, B, C, E, F launch in parallel (~14K max tokens)
+- **Group 2:** Agent D runs after A-C complete (~5K tokens)
+- **Total estimated:** ~42K tokens across all agents
+- **Wall-clock bottleneck:** Agent C at ~14K tokens
